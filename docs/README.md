@@ -15,7 +15,7 @@ architecture to deployment.
 | Database | PostgreSQL |
 | Hosting | Vercel (frontend), Railway (backend) |
 | Payments | Stripe Connect |
-| Email | SendGrid |
+| Email | Resend (HTTPS API) |
 | SMS | Twilio (A2P 10DLC) |
 | Push notifications | Web Push API (VAPID) |
 | Auth | JWT (SimpleJWT), role-based access control |

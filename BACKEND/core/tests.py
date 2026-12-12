@@ -496,3 +496,94 @@ class ErrorShape(TestCase):
         self.assertEqual(res.status_code, 400)
         self.assertIsInstance(res.json()["error"], str)
         self.assertIn("fields", res.json())
+
+
+class _FakeResponse:
+    status = 200
+
+    def __init__(self, body=b'{"id": "email_123"}'):
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+@override_settings(
+    RESEND_API_KEY="re_test_key",
+    SENDGRID_API_KEY="",
+    EMAIL_DOMAIN="headzupp.com",
+    EMAIL_REPLY_TO="headzupbarbershop@headzupp.com",
+    EMAIL_FOOTER="HEADZ UP Barbershop · (601) 878-1747",
+    DEFAULT_FROM_EMAIL="HEADZ UP <headzupbarbershop@headzupp.com>",
+)
+class EmailSending(TestCase):
+    """Emails go out through Resend's HTTPS API (Railway blocks SMTP)."""
+
+    def _send(self, **kw):
+        import json
+
+        from core.views import _send_email
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResponse()) as urlopen:
+            ok = _send_email(
+                kw.get("to", "client@example.com"),
+                "Booking Confirmed",
+                "See you Tuesday.",
+                "<html><body><p>See you Tuesday.</p></body></html>",
+            )
+        req = urlopen.call_args[0][0] if urlopen.called else None
+        payload = json.loads(req.data) if req else None
+        return ok, req, payload
+
+    def test_sends_through_resend(self):
+        ok, req, payload = self._send()
+        self.assertTrue(ok)
+        self.assertEqual(req.full_url, "https://api.resend.com/emails")
+        self.assertEqual(req.get_header("Authorization"), "Bearer re_test_key")
+        self.assertNotIn("Python-urllib", req.get_header("User-agent"))
+        self.assertEqual(payload["to"], ["client@example.com"])
+        self.assertEqual(payload["from"], "HEADZ UP <headzupbarbershop@headzupp.com>")
+        self.assertEqual(payload["reply_to"], "headzupbarbershop@headzupp.com")
+
+    def test_footer_carries_the_shop_phone(self):
+        _, _, payload = self._send()
+        self.assertIn("(601) 878-1747", payload["text"])
+        self.assertIn("(601) 878-1747</p></body>", payload["html"])
+
+    @override_settings(DEFAULT_FROM_EMAIL="someone@gmail.com")
+    def test_from_address_stays_on_the_verified_domain(self):
+        _, _, payload = self._send()
+        self.assertEqual(payload["from"], "HEADZ UP <bookings@headzupp.com>")
+
+    def test_no_recipient_sends_nothing(self):
+        ok, req, _ = self._send(to="")
+        self.assertFalse(ok)
+        self.assertIsNone(req)
+
+    @override_settings(RESEND_API_KEY="")
+    def test_no_email_service_set_sends_nothing(self):
+        ok, req, _ = self._send()
+        self.assertFalse(ok)
+        self.assertIsNone(req)
+
+    def test_a_refused_email_is_logged_not_raised(self):
+        import io
+        import urllib.error
+
+        from core.views import _send_email
+
+        err = urllib.error.HTTPError(
+            "https://api.resend.com/emails", 403, "Forbidden", {},
+            io.BytesIO(b'{"message": "The headzupp.com domain is not verified."}'),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=err), self.assertLogs("core.views", "ERROR") as logs:
+            ok = _send_email("client@example.com", "Hi", "Hi", "<p>Hi</p>")
+        self.assertFalse(ok)
+        self.assertIn("not verified", logs.output[0])
+        self.assertNotIn("re_test_key", logs.output[0])

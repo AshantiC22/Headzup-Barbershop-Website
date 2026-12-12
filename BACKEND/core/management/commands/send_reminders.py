@@ -32,7 +32,7 @@ class Command(BaseCommand):
     def handle(self, *args, **kwargs):
         force = kwargs.get('force', False)
         from core.models import Appointment
-        from core.views import _sendgrid_send, _twilio_send, send_cancellation_email, FRONTEND_URL
+        from core.views import _send_email, _twilio_send, send_cancellation_email, FRONTEND_URL
         import datetime
 
         # Force Central Time — matches Hattiesburg MS regardless of server TZ
@@ -82,7 +82,7 @@ class Command(BaseCommand):
                         svc    = appt_full.service.name if appt_full.service else "Appointment"
                         t_str  = appt_full.time.strftime("%I:%M %p").lstrip("0")
                         plain  = f"{client_nm} did not show for their {svc} at {t_str}. Slot auto-released."
-                        _sendgrid_send(
+                        _send_email(
                             barber_email,
                             f"🚫 No-Show: {client_nm} — HEADZ UP",
                             plain,
@@ -120,7 +120,7 @@ class Command(BaseCommand):
         # on the waitlist for that barber/date who hasn't been notified yet.
         try:
             from core.models import WaitlistEntry
-            from core.views import _sendgrid_send, FRONTEND_URL
+            from core.views import _send_email, FRONTEND_URL
 
             # Find open slots: barber+date combos with cancellations in the last 2hrs
             recent_cancels = Appointment.objects.filter(
@@ -190,7 +190,7 @@ class Command(BaseCommand):
   </table>
 </body></html>"""
                     plain = f"Hey {waiting.client_name}! A slot opened up on {date_str}. Book now: {book_url}"
-                    _sendgrid_send(
+                    _send_email(
                         waiting.client_email,
                         f"✂️ A Slot Opened Up — {date_str} — HEADZ UP",
                         plain, html
@@ -263,7 +263,7 @@ class Command(BaseCommand):
                             client_nm, svc_name, barber_nm, appt_date, appt_time,
                             "Your appointment is tomorrow", "#f59e0b", "⏰"
                         )
-                        _sendgrid_send(client_email, subj, plain, html)
+                        _send_email(client_email, subj, plain, html)
                         if client_phone:
                             _twilio_send(client_phone,
                                 f"⏰ HEADZ UP Reminder: Appointment tomorrow!\n"
@@ -312,7 +312,7 @@ class Command(BaseCommand):
                             "Your appointment is in 2 hours", "#ef4444", "✂️"
                         )
                         self.stdout.write(f"  Sending email to {client_email}...")
-                        _sendgrid_send(client_email, subj, plain, html)
+                        _send_email(client_email, subj, plain, html)
                         self.stdout.write(f"  Email sent ✓")
                         if client_phone:
                             _twilio_send(client_phone,
@@ -365,7 +365,7 @@ class Command(BaseCommand):
                             barber_nm, client_nm, svc_name, "Today", appt_time, notes,
                             f"{client_nm} arriving in 2 hours — get ready!", "#f59e0b", "⚡"
                         )
-                        _sendgrid_send(barber_email, subj, plain, html)
+                        _send_email(barber_email, subj, plain, html)
                         if barber_phone:
                             _twilio_send(barber_phone,
                                 f"⚡ HEADZ UP: {client_nm} in 2 hours!\n"
@@ -415,7 +415,7 @@ class Command(BaseCommand):
                             barber_nm, client_nm, svc_name, "Now", appt_time, notes,
                             f"{client_nm} is here — it's time!", "#22c55e", "🪑"
                         )
-                        _sendgrid_send(barber_email, subj, plain, html)
+                        _send_email(barber_email, subj, plain, html)
                         if barber_phone:
                             _twilio_send(barber_phone,
                                 f"🪑 HEADZ UP: {client_nm} is up NOW!\n"
