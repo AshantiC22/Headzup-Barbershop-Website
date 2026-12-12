@@ -167,7 +167,7 @@ def send_booking_confirmation(appointment):
 <tr><td style="border-top:1px solid rgba(255,255,255,0.06);padding-top:20px;margin-top:20px;"><p style="font-size:11px;color:#3f3f46;margin:0;">HEADZ UP Barbershop · 2509 W 4th St, Hattiesburg, MS 39401</p></td></tr>
 </table></td></tr></table>
 </body></html>"""
-        _sendgrid_send(client_email, f"✅ Booking Confirmed — {svc_name} at HEADZ UP", client_plain, client_html)
+        _send_email(client_email, f"✅ Booking Confirmed — {svc_name} at HEADZ UP", client_plain, client_html)
 
     # ── Email BARBER ──────────────────────────────────────────────────────────
     if barber_email:
@@ -197,7 +197,7 @@ def send_booking_confirmation(appointment):
 <tr><td style="border-top:1px solid rgba(255,255,255,0.06);padding-top:20px;margin-top:20px;"><p style="font-size:11px;color:#3f3f46;margin:0;">HEADZ UP Barbershop · 2509 W 4th St, Hattiesburg, MS 39401</p></td></tr>
 </table></td></tr></table>
 </body></html>"""
-        _sendgrid_send(barber_email, f"📅 New Booking — {client_name} at {appt_time}", barber_plain, barber_html)
+        _send_email(barber_email, f"📅 New Booking — {client_name} at {appt_time}", barber_plain, barber_html)
 
     # ── Push notifications — mirrors the email ────────────────────────────────
     try:
@@ -281,8 +281,113 @@ def _ticket_rows(*pairs):
     return rows
 
 
-def _sendgrid_send(to_email, subject, plain, html):
-    """Send email via SendGrid HTTP API — bypasses SMTP port blocks on Railway."""
+def _send_email(to_email, subject, plain, html):
+    """
+    Send one email. Resend when RESEND_API_KEY is set, otherwise SendGrid.
+
+    Both are HTTPS APIs on purpose: Railway blocks SMTP below its Pro plan,
+    so Gmail/Workspace SMTP can't be used from here. Never raises: a failed
+    email is logged and whatever triggered it (a booking, a reminder) goes on.
+    Returns True when the provider accepted the message.
+    """
+    if not to_email:
+        return False
+    if getattr(settings, "RESEND_API_KEY", ""):
+        return _send_via_resend(to_email, subject, plain, html)
+    if getattr(settings, "SENDGRID_API_KEY", ""):
+        return _send_via_sendgrid(to_email, subject, plain, html)
+    logger.error("No email service set in Railway (add RESEND_API_KEY) — skipping email")
+    return False
+
+
+def _email_sender():
+    """
+    (From header, reply-to address) for Resend.
+
+    Resend only sends from a domain verified in the Resend dashboard, so the
+    From address has to be on EMAIL_DOMAIN. DEFAULT_FROM_EMAIL is used when it
+    is; anything else falls back to bookings@EMAIL_DOMAIN. Replies go to
+    EMAIL_REPLY_TO, the inbox someone actually reads.
+    """
+    import re
+    domain     = (getattr(settings, "EMAIL_DOMAIN", "") or "headzupp.com").lower()
+    configured = (getattr(settings, "DEFAULT_FROM_EMAIL", "") or "").strip()
+    match      = re.search(r"<\s*([^<>\s]+@[^<>\s]+)\s*>", configured)
+    address    = (match.group(1) if match else configured).strip()
+    name       = configured.split("<")[0].strip().strip('"') if "<" in configured else ""
+    if not address.lower().endswith("@" + domain):
+        address = f"bookings@{domain}"
+    reply_to = (getattr(settings, "EMAIL_REPLY_TO", "") or "").strip() or address
+    return f"{name or 'HEADZ UP'} <{address}>", reply_to
+
+
+def _with_footer(plain, html):
+    """The shop's name, address and phone at the bottom of every email."""
+    import re
+    footer = getattr(settings, "EMAIL_FOOTER", "")
+    if not footer:
+        return plain, html
+    plain = f"{plain or ''}\n\n—\n{footer}"
+    block = (
+        '<p style="margin:24px 0 0;font-size:12px;line-height:1.5;color:#71717a;'
+        f'text-align:center;">{footer}</p>'
+    )
+    if html and re.search(r"</body>", html, re.IGNORECASE):
+        html = re.sub(r"</body>", block + "</body>", html, count=1, flags=re.IGNORECASE)
+    else:
+        html = f"{html or ''}{block}"
+    return plain, html
+
+
+def _send_via_resend(to_email, subject, plain, html):
+    """Resend HTTP API (https://resend.com/docs/api-reference/emails/send-email)."""
+    import urllib.error
+    import urllib.request
+    import uuid
+    import json as json_lib
+
+    from_header, reply_to = _email_sender()
+    plain, html = _with_footer(plain, html)
+    payload = {
+        "from":     from_header,
+        "to":       [to_email],
+        "subject":  subject,
+        "text":     plain,
+        "html":     html,
+        "reply_to": reply_to,
+        # a unique id stops Gmail folding every booking email into one thread
+        "headers":  {"X-Entity-Ref-ID": uuid.uuid4().hex},
+    }
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=json_lib.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {settings.RESEND_API_KEY}",
+            "Content-Type":  "application/json",
+            # Resend's edge refuses Python's default user agent
+            "User-Agent":    "headzup-backend/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = json_lib.loads(resp.read() or b"{}")
+            logger.info(f"Email sent to {to_email} — Resend {body.get('id', resp.status)}")
+            return True
+    except urllib.error.HTTPError as e:
+        # Resend explains itself (unverified domain, daily limit…); log that, not the key
+        try:
+            detail = json_lib.loads(e.read() or b"{}").get("message", "")
+        except Exception:
+            detail = ""
+        logger.error(f"Resend refused email to {to_email}: HTTP {e.code} {detail}".rstrip())
+    except Exception as e:
+        logger.error(f"Resend send failed to {to_email}: {e}")
+    return False
+
+
+def _send_via_sendgrid(to_email, subject, plain, html):
+    """SendGrid HTTP API. Only used when RESEND_API_KEY isn't set."""
     import urllib.request
     import json as json_lib
     import re
@@ -349,8 +454,10 @@ def _sendgrid_send(to_email, subject, plain, html):
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             logger.info(f"Email sent to {to_email} — SendGrid {resp.status}")
+            return True
     except Exception as e:
         logger.error(f"SendGrid send failed to {to_email}: {e}")
+        return False
 
 
 def send_reschedule_request_email(reschedule_request):
@@ -469,7 +576,7 @@ def send_reschedule_request_email(reschedule_request):
                         f"Decline: {reject_url}\n\n"
                         f"— HEADZ UP Barbershop"
                     )
-                    _sendgrid_send(
+                    _send_email(
                         barber_email,
                         f"↻ Reschedule Request from {client_name} — HEADZ UP",
                         plain_b, html_b
@@ -503,7 +610,7 @@ def send_reschedule_request_email(reschedule_request):
                         f"Your original appointment ({old_date} at {old_time}) remains active until then.\n\n"
                         f"— HEADZ UP Barbershop"
                     )
-                    _sendgrid_send(
+                    _send_email(
                         client_email,
                         f"✓ Reschedule Request Received — HEADZ UP",
                         plain_c, html_c
@@ -540,7 +647,7 @@ def send_reschedule_request_email(reschedule_request):
                         f"Decline: {reject_url}\n\n"
                         f"— HEADZ UP Barbershop"
                     )
-                    _sendgrid_send(
+                    _send_email(
                         client_email,
                         f"↻ Appointment Reschedule Proposed — HEADZ UP",
                         plain, html
@@ -673,7 +780,7 @@ def send_reschedule_response_email(reschedule_request, accepted):
   </table>
 </body></html>"""
                     plain = f"Hi {client_name},\n\nYour reschedule has been APPROVED by {barber_name}.\n\nNew Time: {new_date_str} at {new_time_str}\nService: {service_name}\nLocation: 2509 W 4th St, Hattiesburg, MS 39401\n\nSee you then!\n— HEADZ UP Barbershop"
-                    _sendgrid_send(client_email, subject, plain, html)
+                    _send_email(client_email, subject, plain, html)
 
                 else:
                     # ── DECLINED — email client their original time still stands ──
@@ -739,7 +846,7 @@ def send_reschedule_response_email(reschedule_request, accepted):
   </table>
 </body></html>"""
                     plain = f"Hi {client_name},\n\nYour reschedule request was declined by {barber_name}.\n\nYour original appointment still stands:\n{orig_date_str} at {orig_time_str}\nService: {service_name}\n\n— HEADZ UP Barbershop"
-                    _sendgrid_send(client_email, subject, plain, html)
+                    _send_email(client_email, subject, plain, html)
         except Exception as e:
             import logging
             logging.getLogger(__name__).error(f"Reschedule response email failed: {e}")
@@ -860,7 +967,7 @@ def send_cancellation_email(appointment, cancelled_by="client"):
                     f"Date: {appt_date} at {appt_time}\n\n"
                     f"That slot is now open.\n— HEADZ UP Barbershop"
                 )
-                _sendgrid_send(barber_email, f"📅 Appointment Cancelled by {client_name} — HEADZ UP", plain, html)
+                _send_email(barber_email, f"📅 Appointment Cancelled by {client_name} — HEADZ UP", plain, html)
                 logger.info(f"Cancellation email sent to barber: {barber_email}")
 
             elif cancelled_by == "barber" and client_email:
@@ -923,7 +1030,7 @@ def send_cancellation_email(appointment, cancelled_by="client"):
                     f"Please rebook at your convenience: {FRONTEND_URL}/book\n\n"
                     f"— HEADZ UP Barbershop"
                 )
-                _sendgrid_send(client_email, f"Your Appointment Has Been Cancelled — HEADZ UP", plain, html)
+                _send_email(client_email, f"Your Appointment Has Been Cancelled — HEADZ UP", plain, html)
                 logger.info(f"Cancellation email sent to client: {client_email}")
 
         except Exception as e:
@@ -1045,7 +1152,7 @@ def send_welcome_email(user):
                 f"{describe_week()}\n\n"
                 f"— HEADZ UP Barbershop"
             )
-            _sendgrid_send(user.email, subject, plain, html)
+            _send_email(user.email, subject, plain, html)
             logger.info(f"Welcome email sent to {user.email}")
         except Exception as e:
             logger.error(f"send_welcome_email failed: {e}", exc_info=True)
@@ -1154,7 +1261,7 @@ def send_deposit_paid_email(appointment):
                 f"Service: {service_name}\nDate: {appt_date} at {appt_time}\n\n"
                 f"— HEADZ UP Barbershop"
             )
-            _sendgrid_send(barber_email, subject, plain, html)
+            _send_email(barber_email, subject, plain, html)
             logger.info(f"Deposit paid email sent to barber: {barber_email}")
         except Exception as e:
             logger.error(f"send_deposit_paid_email failed: {e}", exc_info=True)
@@ -1273,7 +1380,7 @@ def send_review_request_email(appointment):
                 f"Ready to book again? {FRONTEND_URL}/book\n\n"
                 f"— HEADZ UP Barbershop"
             )
-            _sendgrid_send(client_email, subject, plain, html)
+            _send_email(client_email, subject, plain, html)
             logger.info(f"Review request email sent to {client_email}")
         except Exception as e:
             logger.error(f"send_review_request_email failed: {e}", exc_info=True)
@@ -1496,57 +1603,41 @@ class TestSMSView(APIView):
 
 
 class TestEmailView(APIView):
-    """POST /api/test-email/ {"to":"email@example.com"} — tests SendGrid config"""
+    """POST /api/test-email/ {"to": "email@example.com"}: send one test email
+    through whichever service is set up, and show what the server sees."""
     permission_classes = [IsAdminUser]
 
     def post(self, request):
-        import urllib.request, json as json_lib, re, logging
-        logger = logging.getLogger(__name__)
-        to_email   = request.data.get("to", "").strip()
-        api_key    = getattr(settings, "SENDGRID_API_KEY", "")
-        from_email = getattr(settings, "DEFAULT_FROM_EMAIL", "")
-        match      = re.search(r'<(.+?)>', from_email)
-        sender     = match.group(1) if match else from_email
-
+        to_email = str(request.data.get("to", "")).strip()
+        resend   = bool(getattr(settings, "RESEND_API_KEY", ""))
+        sendgrid = bool(getattr(settings, "SENDGRID_API_KEY", ""))
+        from_header, reply_to = _email_sender()
         config = {
-            "SENDGRID_API_KEY":   "SET (" + api_key[:8] + "...)" if api_key else "NOT SET",
-            "DEFAULT_FROM_EMAIL": from_email or "NOT SET",
-            "sender_email":       sender or "EMPTY — this will fail",
-            "to_email":           to_email,
+            # never echo key characters, only whether they're there
+            "service":   "Resend" if resend else "SendGrid" if sendgrid else "none",
+            "RESEND_API_KEY":   "set" if resend else "not set",
+            "SENDGRID_API_KEY": "set" if sendgrid else "not set",
+            "from":      from_header if resend else getattr(settings, "DEFAULT_FROM_EMAIL", ""),
+            "reply_to":  reply_to,
+            "to":        to_email,
         }
-
-        if not api_key:
-            return Response({"error": "SENDGRID_API_KEY not set", "config": config}, status=400)
-        if not from_email or not sender:
-            return Response({"error": "DEFAULT_FROM_EMAIL not set or malformed", "config": config}, status=400)
-        if not to_email or "@" not in to_email:
+        if not (resend or sendgrid):
+            return Response({"error": "No email service set. Add RESEND_API_KEY in Railway.", "config": config}, status=400)
+        if "@" not in to_email:
             return Response({"error": "to must be a valid email", "config": config}, status=400)
 
-        payload = {
-            "personalizations": [{"to": [{"email": to_email}]}],
-            "from": {"email": sender, "name": "HEADZ UP Test"},
-            "subject": "✅ HEADZ UP — SendGrid Test Email",
-            "content": [
-                {"type": "text/plain", "value": "This is a test email from HEADZ UP. SendGrid is working!"},
-                {"type": "text/html",  "value": "<h1>HEADZ UP</h1><p>SendGrid is working! ✅</p>"},
-            ],
-        }
-        try:
-            data = json_lib.dumps(payload).encode("utf-8")
-            req  = urllib.request.Request(
-                "https://api.sendgrid.com/v3/mail/send",
-                data=data,
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                return Response({"success": True, "sendgrid_status": resp.status, "config": config})
-        except urllib.error.HTTPError as e:
-            try:   err = json_lib.loads(e.read().decode())
-            except: err = str(e)
-            return Response({"success": False, "sendgrid_error": err, "config": config}, status=400)
-        except Exception as e:
-            return Response({"success": False, "error": str(e), "config": config}, status=500)
+        ok = _send_email(
+            to_email,
+            "HEADZ UP test email",
+            "This is a test from the HEADZ UP website. Email is working.",
+            "<p>This is a test from the HEADZ UP website. Email is working.</p>",
+        )
+        if ok:
+            return Response({"success": True, "config": config})
+        return Response(
+            {"success": False, "error": "The email service refused it. The server log says why.", "config": config},
+            status=502,
+        )
 
 
 def _normalize_phone(phone):
@@ -2095,7 +2186,7 @@ class BarberRegisterView(APIView):
             if email:
                 try:
                     first = full_name.split()[0]
-                    _sendgrid_send(
+                    _send_email(
                         email,
                         f"Welcome to HEADZ UP ✂️ — You're on the Team",
                         f"Hey {first}! Welcome to HEADZ UP Barbershop. Log into your dashboard to set your schedule and start taking bookings: {FRONTEND_URL}/barber-dashboard",
@@ -2286,7 +2377,7 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                     appt_date    = appt_full.date.strftime("%A, %B %d, %Y")
                     appt_time    = appt_full.time.strftime("%I:%M %p").lstrip("0")
                     if client_email:
-                        _sendgrid_send(
+                        _send_email(
                             client_email,
                             f"Appointment Cancelled — HEADZ UP",
                             f"Hey {client_name}, your {svc_name} on {appt_date} at {appt_time} with {barber_name} has been cancelled. Book again anytime: {FRONTEND_URL}/book",
@@ -3072,7 +3163,7 @@ Questions? Contact HEADZ UP Barbershop directly.
   <div style="background:linear-gradient(to right,#ef4444,#f59e0b);height:2px;"></div>
 </div>
 """
-    _sendgrid_send(email, subject, plain, html)
+    _send_email(email, subject, plain, html)
 
 
 class IssueStrikeView(APIView):
@@ -4510,7 +4601,7 @@ class WalkInBookingView(APIView):
                         f"{FRONTEND_URL}/book\n\n"
                         f"See you next time!\n— HEADZ UP Barbershop\n2509 W 4th St, Hattiesburg MS"
                     )
-                    _sendgrid_send(
+                    _send_email(
                         email,
                         f"Great seeing you, {client_name}! Join the HEADZ UP family ✂️",
                         plain, html
@@ -5250,7 +5341,7 @@ class ClientWaitlistView(APIView):
                     svc_nm     = service.name if service else "Any service"
                     date_str   = entry.date.strftime("%A, %B %d, %Y")
                     plain      = f"{client_nm} joined the waitlist for {date_str} ({svc_nm})"
-                    from core.views import _sendgrid_send, FRONTEND_URL
+                    from core.views import _send_email, FRONTEND_URL
                     html = f"""<!DOCTYPE html><html><body style="background:#050505;color:white;font-family:'Helvetica Neue',Arial;padding:40px 20px;">
 <table style="max-width:520px;margin:0 auto;">
 <tr><td style="padding-bottom:20px;"><p style="font-family:'Courier New',monospace;font-size:20px;font-weight:900;text-transform:uppercase;">HEADZ<span style="color:#f59e0b;font-style:italic;">UP</span></p></td></tr>
@@ -5264,7 +5355,7 @@ class ClientWaitlistView(APIView):
 </td></tr>
 <tr><td style="padding-top:20px;"><a href="{FRONTEND_URL}/barber-dashboard" style="display:inline-block;padding:13px 26px;background:#f59e0b;color:black;font-family:'Courier New',monospace;font-size:10px;font-weight:900;text-transform:uppercase;text-decoration:none;">View Dashboard &rarr;</a></td></tr>
 </table></body></html>"""
-                    _sendgrid_send(barber_email, f"⏳ New Waitlist Entry — {client_nm}", plain, html)
+                    _send_email(barber_email, f"⏳ New Waitlist Entry — {client_nm}", plain, html)
             except Exception as e:
                 logger.error(f"Waitlist notify failed: {e}")
         _notify()  # synchronous
@@ -5699,7 +5790,7 @@ class BarberBlastView(APIView):
 </table></td></tr></table>
 </body></html>"""
                     plain = f"{personal_msg}\n\nVisit us: {FRONTEND_URL}\nBook online: {FRONTEND_URL}/book\n\nHEADZ UP Barbershop · 2509 W 4th St, Hattiesburg MS"
-                    _sendgrid_send(email, subject, plain, html)
+                    _send_email(email, subject, plain, html)
                     email_sent += 1
                 except Exception as e:
                     email_failed += 1
@@ -6025,7 +6116,7 @@ class AppointmentReminderView(APIView):
   <tr><td style="border-top:1px solid rgba(255,255,255,0.06);padding-top:20px;margin-top:20px;"><p style="font-size:11px;color:#3f3f46;margin:0;">HEADZ UP Barbershop · 2509 W 4th St, Hattiesburg, MS 39401</p></td></tr>
 </table></td></tr></table>
 </body></html>"""
-                _sendgrid_send(client_email, f"📅 Reminder: {svc_name} tomorrow at {appt_time} — HEADZ UP", plain, html)
+                _send_email(client_email, f"📅 Reminder: {svc_name} tomorrow at {appt_time} — HEADZ UP", plain, html)
                 sent.append("email")
                 logger.info(f"Manual reminder email sent to {client_email} for appt {pk}")
 
@@ -6377,7 +6468,7 @@ class BarberRescheduleRequestView(APIView):
                     f"{FRONTEND_URL}/dashboard",
                     "View My Appointments"
                 )
-                _sendgrid_send(client_email, subject, plain, html)
+                _send_email(client_email, subject, plain, html)
             except Exception as notify_err:
                 import logging
                 logging.getLogger(__name__).error(f"Notify failed: {notify_err}")

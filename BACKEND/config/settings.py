@@ -170,9 +170,19 @@ ONLINE_PAYMENTS = os.environ.get("ONLINE_PAYMENTS", "off").strip().lower() == "o
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://headzupp.com")
 BACKEND_URL  = os.environ.get("BACKEND_URL",  "https://api.headzupp.com")
 
-# ── Email — SendGrid HTTP API (not SMTP — Railway blocks port 587) ────────────
+# ── Email — HTTPS APIs only (Railway blocks SMTP below its Pro plan) ──────────
+# Resend is used when RESEND_API_KEY is set; SendGrid is the fallback.
+RESEND_API_KEY     = os.environ.get("RESEND_API_KEY", "")
+# The domain verified in Resend. Mail is always sent from an address on it.
+EMAIL_DOMAIN       = os.environ.get("EMAIL_DOMAIN", "headzupp.com")
+# Where a client's "Reply" goes: an inbox someone reads.
+EMAIL_REPLY_TO     = os.environ.get("EMAIL_REPLY_TO", "headzupbarbershop@headzupp.com")
+# Bottom of every email. Keep the phone in step with FRONTEND/frontend/lib/shop.js.
+EMAIL_FOOTER       = os.environ.get(
+    "EMAIL_FOOTER", "HEADZ UP Barbershop · 2509 W 4th St, Hattiesburg, MS 39401 · (601) 878-1747"
+)
 SENDGRID_API_KEY   = os.environ.get("SENDGRID_API_KEY", "")
-DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "HEADZ UP <noreply@headzup.com>")
+DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "HEADZ UP <bookings@headzupp.com>")
 EMAIL_BACKEND      = "django.core.mail.backends.smtp.EmailBackend"
 EMAIL_HOST         = "smtp.sendgrid.net"
 EMAIL_PORT         = 465
